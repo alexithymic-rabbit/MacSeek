@@ -46,6 +46,28 @@ which experts the next layer will need before it asks for them.
 
 ## Results
 
+### 128 GB Apple Silicon: DeepSeek-V4.1-Flash-1214 (`MXFP4-T4`, 408.5 GB) + Native Metal 4 Vision (`mmproj`)
+
+Reference machine: **Apple MacBook Pro · Apple M5 Max** (18-core CPU: 6 Super + 12 Performance, **40-core GPU**, **128 GB Unified Memory**, **2 TB internal Apple NVMe SSD**, **macOS 27.0.1**), batch size 1. Checkpoint: `408.5 GB` `MXFP4-T4` (`276.5 GB` unquantized `4.25-bit` OCP `MXFP4` routed experts [`18.87 MB`/slot], `7.88 GiB` `Q8_0` dense weights & sparse-attention indexer, `Q4_K` Engram) + resident `0.91 GiB` Metal 4 `mmproj` (`SigLIP2` 32-layer ViT + `3×3` Aligner), capped at a multitasking-safe **`64.0 GiB` expert arena** (`3,640` slots = `23.7%` resident; `74.4 GiB` total process footprint, `~52 GiB` free RAM):
+
+| Workload / Gate | **MacSeek (`1214 MXFP4-T4` + Vision)** | Notes |
+|---|---:|---|
+| Cold startup (`7.88 GiB` dense + `0.91 GiB` `mmproj`) | **2.1–2.4 s** (`70–78 ms` `mmproj`) | `MTLBinaryArchive` + queue-resident `MTLBuffer` |
+| Context snapshot reload (`31K` / `199K` state) | **20 ms / 80 ms** | Bit-exact KV + compressor + Engram restore |
+| Prefill, `16K` (`4 × 4K`) / `32K` (`31,070` tok) | **223.4 / 214.0 tok/s** | `~13.0 GB/s` NVMe streaming, `swap_grew=false` |
+| **Prefill, full `200K` (`199,080`-token needle)** | **225.3 tok/s (14m 43.9s)** | `215.4 @ 32K` → `227.4 @ 96K` → **`240.3 tok/s @ 192K`** (`10.91 TB` streamed) |
+| Prefill chunk (`4K` @ `31K` / `199K` depth) | **203.6 / 184.9 tok/s** | Zero swap growth (`0.00 MB` delta, VM pressure `1`) |
+| Decode `n=1` across 8 short workloads (cold / warm) | **9.4–17.4 / 13.0–21.9 tok/s** | `92.3%–96.0%` expert hit rate |
+| **Live `--spec 8`: `json` / `math` / `chat_think`** | **24.71 / 20.79 / 19.72 tok/s** | `99.0%` / `69.3%` / `44.4%` draft accept, `0-ULP` exact |
+| **Decode @ `31K` (`n=1` warm / `--spec 8` / `K=4` oracle)** | **32.79 / 48.17 / 70.04 tok/s** | `95.7%` draft accept (`1.47×` vs warm `n=1`), `128/128` bit-exact |
+| **Decode @ `199K` (`n=1` warm / `--spec 8` / `K=4` oracle)** | **13.46 / 13.79 / 18.98 tok/s** | `92.6%` hit rate at `200K` depth, `128/128` bit-exact |
+| **`32K` & `200K` Needle-in-a-Haystack (`SPEC=0` vs `SPEC=8`)** | **PASS (`0-byte` diff)** | Exact `'MAPLE-7314-QUARTZ'` at `31,071` & `199,081` tokens |
+| **Metal 4 Tensor-Core Vision (`SD` / `720p` / `1080p` / `4K`)** | **198 ms / 809 ms / 1.91 s / 1.97 s** | Single Metal 4 CB (`matmul2d` FlashAttention-2, `44 µs` cached, `cos = 1.00000000`) |
+
+---
+
+### 64 GB Apple Silicon: Reference Benchmarks
+
 Same 64 GB Mac (reference machine: Apple M5 Pro, 20-core GPU, 60 GiB unified GPU budget), batch size 1.
 
 ### DeepSeek-V4.1-Flash-1214 (Unsloth `UD-IQ1_S`, 233.0 GB — current default)
@@ -163,7 +185,7 @@ hf download unsloth/DeepSeek-V4.1-Flash-1017-GGUF \
   --revision 8a6ec9cf118e785a362ea94ee123c61c70553be6
 ```
 
-> **Note:** Downloads resume automatically if interrupted. You only need the main split `.gguf` files (`00001-of-00005` … `00005-of-00005` for Unsloth 1214/1017, or `00001-of-00007` … `00007-of-00007` for AtomicChat 1214). The optional `mmproj` (vision) and `DSpark` (draft) files are not needed and are ignored by MacSeek. Keep all split files on your **internal SSD** — MacSeek streams experts straight from disk at ~13–15 GB/s, so external drives will bottleneck decode and prefill.
+> **Note:** Downloads resume automatically if interrupted. Place all split `.gguf` files in one folder on your **internal SSD** — MacSeek streams experts straight from disk at ~13–15 GB/s, so external drives will bottleneck decode and prefill. If an `mmproj*.gguf` vision projector file is present in the same folder (or set via `MACSEEK_MMPROJ`), MacSeek automatically loads it onto the GPU for native multimodal vision (`MACSEEK_MMPROJ=none` disables vision); `DSpark` draft files are not needed.
 
 ### 2. Where MacSeek looks (and how to use an existing download)
 
@@ -221,7 +243,7 @@ curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/jso
 }'
 ```
 
-Supports `/v1/chat/completions` (streaming, tools, `reasoning_content`), `/v1/completions`, `/v1/models`,
+Supports `/v1/chat/completions` (streaming, multimodal `image_url` base64 `data:` blocks when `mmproj` is loaded, tools, `reasoning_content`), `/v1/completions`, `/v1/models`,
 `/health`, `/props` and live engine stats at `/v1/stats`. Sampling: temperature, top_p, top_k, min_p, penalties,
 seed, stop, logit_bias. Thinking mode: `reasoning_effort` or `chat_template_kwargs.thinking_mode`.
 Details: [docs/serve.md](docs/serve.md).
